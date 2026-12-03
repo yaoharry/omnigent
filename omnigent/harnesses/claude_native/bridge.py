@@ -4840,6 +4840,7 @@ def _hook_record_from_jsonl_record(record: _JsonlRecord) -> ClaudeHookRecord:
         failure_context = claude_failure_context(
             payload,
             error_text=original_details if isinstance(original_details, str) else None,
+            is_hook_error_details=True,
         )
         failure_message = (
             _display_text(raw_details, is_api_error=True) if raw_details is not None else None

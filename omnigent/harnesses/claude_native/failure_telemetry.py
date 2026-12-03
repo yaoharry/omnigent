@@ -13,11 +13,15 @@ from omnigent.native.failure_telemetry import (
 )
 
 _API_ERROR = re.compile(r"^\s*API Error:\s*([1-5][0-9]{2})\b")
+_HOOK_STATUS_JSON = re.compile(r"^\s*([1-5][0-9]{2})\s+(?=\{)")
 _API_ERROR_BODY_MAX_CHARS = 16384
 
 
 def claude_failure_context(
-    entry: dict[str, object], *, error_text: str | None = None
+    entry: dict[str, object],
+    *,
+    error_text: str | None = None,
+    is_hook_error_details: bool = False,
 ) -> FailureContext:
     """Keep native IDs distinct from request IDs belonging to the event transport."""
     message = entry.get("message")
@@ -51,19 +55,25 @@ def claude_failure_context(
     envelope = entry
     if isinstance(error, dict):
         context["inference_detail_source"] = "structured_error"
-    elif (
-        error_text is not None
-        and (match := _API_ERROR.match(error_text[:_API_ERROR_BODY_MAX_CHARS])) is not None
-    ):
-        context["http_status"] = int(match[1])
-        context["inference_detail_source"] = "api_error_text"
-        context["native_error_message"] = error_text
-        if len(error_text) <= _API_ERROR_BODY_MAX_CHARS:
+    elif error_text is not None:
+        match = _API_ERROR.match(error_text[:_API_ERROR_BODY_MAX_CHARS])
+        prefixed_api_error = match is not None
+        if match is None and is_hook_error_details:
+            match = _HOOK_STATUS_JSON.match(error_text[:_API_ERROR_BODY_MAX_CHARS])
+        decoded = None
+        if match is not None and len(error_text) <= _API_ERROR_BODY_MAX_CHARS:
             body = error_text[match.end() :].strip()
             try:
                 decoded = json.loads(body) if body.startswith("{") else None
             except (ValueError, RecursionError):
                 decoded = None
+        # Bare status/JSON is authoritative only in StopFailure.error_details.
+        if match is not None and (prefixed_api_error or isinstance(decoded, dict)):
+            context["http_status"] = int(match[1])
+            context["inference_detail_source"] = (
+                "api_error_text" if prefixed_api_error else "hook_error_details"
+            )
+            context["native_error_message"] = error_text
             if isinstance(decoded, dict):
                 envelope = decoded
                 error = decoded.get("error", decoded)

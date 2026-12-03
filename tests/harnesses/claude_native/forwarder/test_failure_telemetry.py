@@ -751,7 +751,33 @@ def test_only_a_later_completed_parent_turn_supersedes_a_failure(
 
 
 @pytest.mark.asyncio
-async def test_hook_category_and_identity_survive_retry(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "error_details,expected_fields",
+    [
+        ("API Error: 500 Overloaded", {"http_status": 500}),
+        (
+            '400 {"error":{"type":"invalid_request_error","code":"BAD_REQUEST",'
+            '"param":"input","message":"Synthetic input exceeds the context window"},'
+            '"request_id":"error-request","gateway_request_id":"gateway-request",'
+            '"provider_request_id":"provider-request"}',
+            {
+                "http_status": 400,
+                "provider_error_type": "invalid_request_error",
+                "provider_error_code": "BAD_REQUEST",
+                "provider_error_param": "input",
+                "native_error_message": "Synthetic input exceeds the context window",
+                "native_error_request_id": "error-request",
+                "gateway_request_id": "gateway-request",
+                "provider_request_id": "provider-request",
+                "inference_detail_source": "hook_error_details",
+            },
+        ),
+    ],
+    ids=["prefixed-text", "status-json"],
+)
+async def test_hook_category_and_identity_survive_retry(
+    tmp_path: Path, error_details: str, expected_fields: FailureContext
+) -> None:
     bridge_dir = tmp_path / "bridge"
     bridge.record_hook_event(
         bridge_dir,
@@ -759,7 +785,7 @@ async def test_hook_category_and_identity_survive_retry(tmp_path: Path) -> None:
             "hook_event_name": "StopFailure",
             "session_id": "native-session",
             "error": "server_error",
-            "error_details": "API Error: 500 Overloaded",
+            "error_details": error_details,
             "last_assistant_message": "I am waiting for a background task.",
         },
     )
@@ -802,7 +828,8 @@ async def test_hook_category_and_identity_survive_retry(tmp_path: Path) -> None:
     assert second["failure_context"]["native_session_id"] == "native-session"
     assert second["failure_context"]["diagnostic_capture_enabled"] is False
     assert second["response_id"] == "resp_synthetic"
-    assert second["failure_detail"] == "API Error: 500 Overloaded"
+    assert second["failure_detail"] == error_details
+    assert {key: second["failure_context"][key] for key in expected_fields} == expected_fields
     assert "native_api_error_message" not in second["failure_context"]
 
 
@@ -1132,17 +1159,14 @@ def test_native_error_extraction(
     assert not (set(absent) & context.keys())
 
 
-def test_hook_inference_fields_are_parsed_before_display_truncation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("prefix", ["API Error: 400 ", "400 "])
+@pytest.mark.parametrize("nested", [False, True])
+def test_hook_inference_fields_are_parsed_before_display_truncation(
+    tmp_path: Path, prefix: str, nested: bool
+) -> None:
     bridge_dir = tmp_path / "bridge"
-    error_text = "API Error: 400 " + json.dumps(
-        {
-            "error": {
-                "type": "invalid_request_error",
-                "param": "user",
-                "message": "x" * 6000,
-            }
-        }
-    )
+    error = {"type": "invalid_request_error", "param": "user", "message": "x" * 6000}
+    error_text = prefix + json.dumps({"error": error} if nested else error)
     bridge.record_hook_event(
         bridge_dir,
         {
@@ -1157,3 +1181,58 @@ def test_hook_inference_fields_are_parsed_before_display_truncation(tmp_path: Pa
     assert record.failure_context["provider_error_type"] == "invalid_request_error"
     assert record.failure_context["provider_error_param"] == "user"
     assert len(record.failure_context["native_error_message"]) == 1024
+    assert record.failure_context["http_status"] == 400
+    assert record.failure_context["native_error_category"] == "invalid_request"
+    assert "native_api_error_message" not in record.failure_context
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        None,
+        "400 not a JSON response",
+        "400 {malformed}",
+        '400 ["not an object"]',
+        '400 {"message":"' + "x" * 16384 + '"}',
+    ],
+    ids=["missing", "plain-text", "malformed", "array", "oversized"],
+)
+def test_hook_status_json_requires_a_bounded_object(tmp_path: Path, details: str | None) -> None:
+    bridge_dir = tmp_path / "bridge"
+    bridge.record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "StopFailure",
+            "session_id": "native-session",
+            "error": "invalid_request",
+            "error_details": details,
+        },
+    )
+    (record,) = bridge.read_hook_events_since_with_position(bridge_dir, 0).records
+    context = record.failure_context
+    assert context["native_error_category"] == "invalid_request"
+    assert not {"http_status", "inference_detail_source", "native_error_message"} & context.keys()
+
+
+def test_bare_status_json_does_not_change_transcript_or_structured_evidence(
+    tmp_path: Path,
+) -> None:
+    details = '400 {"error":{"type":"invalid_request_error","message":"Synthetic failure"}}'
+    context = claude_failure_context({"error": "invalid_request"}, error_text=details)
+    assert not {"http_status", "inference_detail_source", "native_error_message"} & context.keys()
+    bridge_dir = tmp_path / "bridge"
+    bridge.record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "StopFailure",
+            "session_id": "native-session",
+            "error": {"code": "structured-code", "message": "Structured failure"},
+            "error_details": details,
+            "status_code": 503,
+        },
+    )
+    (record,) = bridge.read_hook_events_since_with_position(bridge_dir, 0).records
+    assert record.failure_context["provider_error_code"] == "structured-code"
+    assert record.failure_context["native_error_message"] == "Structured failure"
+    assert record.failure_context["http_status"] == 503
+    assert record.failure_context["inference_detail_source"] == "structured_error"
