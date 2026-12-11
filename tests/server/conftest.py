@@ -460,6 +460,8 @@ def _reset_elicitation_state() -> Iterator[None]:
     # Presence is likewise module-global (keyed by conversation/user)
     # with pending leave-grace timers that would fire into later tests.
     presence.reset_for_tests()
+    # Stop-intent markers outlive tests that stop or restart a runner without a disconnect sweep.
+    sessions_routes._intentional_stop_sessions.clear()
 
 
 # Originals of the sessions-module globals that many tests monkeypatch.
