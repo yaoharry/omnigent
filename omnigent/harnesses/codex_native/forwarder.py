@@ -8,8 +8,10 @@ import functools
 import hashlib
 import json
 import logging
+import os
 import re
 import shlex
+import time
 import urllib.error
 import urllib.request
 import weakref
@@ -40,6 +42,7 @@ from omnigent.harnesses.codex_native.app_server import (
     codex_rejects_request_method,
 )
 from omnigent.harnesses.codex_native.bridge import (
+    _STATE_FILE,
     CODEX_NATIVE_BRIDGE_ID_LABEL_KEY,
     CODEX_NATIVE_DIRECT_THREAD_START_TIMEOUT_SECONDS,
     MCP_STARTUP_STARTING,
@@ -11244,8 +11247,39 @@ def _is_active_turn_delta(bridge_dir: Path, turn_id: str | None) -> bool:
     """
     if turn_id is None:
         return False
-    state = read_bridge_state(bridge_dir)
+    state = _cached_bridge_state(bridge_dir)
     return state is not None and state.active_turn_id == turn_id
+
+
+# Bridge state is rewritten by atomic replace, so a changed stat means a new write.
+# Only a file last written before this window is cached: a write landing after the
+# read then always changes the mtime, even on a coarse-grained clock.
+_BRIDGE_STATE_CACHE_SETTLE_NS = 2_000_000_000
+_bridge_state_cache: dict[Path, tuple[tuple[int, int, int], CodexNativeBridgeState | None]] = {}
+
+
+def _cached_bridge_state(bridge_dir: Path) -> CodexNativeBridgeState | None:
+    """
+    Read bridge state for a per-delta check, reusing the parse while the file is unchanged.
+
+    :param bridge_dir: Native Codex bridge directory.
+    :returns: Parsed state, or ``None`` when state is unavailable or malformed.
+    """
+    try:
+        stat_result = os.stat(bridge_dir / _STATE_FILE)
+    except OSError:
+        _bridge_state_cache.pop(bridge_dir, None)
+        return read_bridge_state(bridge_dir)
+    signature = (stat_result.st_ino, stat_result.st_size, stat_result.st_mtime_ns)
+    cached = _bridge_state_cache.get(bridge_dir)
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+    state = read_bridge_state(bridge_dir)
+    if stat_result.st_mtime_ns < time.time_ns() - _BRIDGE_STATE_CACHE_SETTLE_NS:
+        _bridge_state_cache[bridge_dir] = (signature, state)
+    else:
+        _bridge_state_cache.pop(bridge_dir, None)
+    return state
 
 
 def _item_id_from_delta_params(params: _JsonObject) -> str | None:

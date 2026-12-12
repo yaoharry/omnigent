@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import time
+from pathlib import Path
 
 import httpx
 import pytest
 
 from omnigent.harnesses.codex_native import forwarder as fwd
+from omnigent.harnesses.codex_native.bridge import _STATE_FILE
 from tests.harnesses.codex_native.forwarder._support import (
     _RecordingClient,
+    _seed_active_turn,
 )
 
 
@@ -602,3 +607,26 @@ async def test_default_delta_flush_waits_for_the_200ms_batch_window() -> None:
             assert elapsed[0] >= 0.18, elapsed
         finally:
             await coalescer.close()
+
+
+def test_delta_active_turn_check_caches_a_settled_state_until_it_is_rewritten(
+    tmp_path: Path,
+) -> None:
+    """A settled bridge state is parsed once, yet the next turn's write is still seen."""
+    _seed_active_turn(tmp_path, "turn_1")
+    settled = time.time() - 60
+    os.utime(tmp_path / _STATE_FILE, (settled, settled))
+
+    assert fwd._is_active_turn_delta(tmp_path, "turn_1")
+    assert fwd._is_active_turn_delta(tmp_path, "turn_1")
+    _seed_active_turn(tmp_path, "turn_2")
+    assert not fwd._is_active_turn_delta(tmp_path, "turn_1")
+    assert fwd._is_active_turn_delta(tmp_path, "turn_2")
+
+
+def test_delta_active_turn_check_does_not_cache_a_just_written_state(tmp_path: Path) -> None:
+    """A state written inside the settle window is never cached."""
+    _seed_active_turn(tmp_path, "turn_1")
+
+    assert fwd._is_active_turn_delta(tmp_path, "turn_1")
+    assert tmp_path not in fwd._bridge_state_cache
