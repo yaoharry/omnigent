@@ -586,3 +586,35 @@ async def test_an_invocation_sends_the_runner_the_live_offer_it_is_given(
     [body] = bodies
     assert body.get("session_skills") == offer
     assert ("session_skills" in body) is (offer is not None)
+
+
+async def test_a_silent_host_logs_the_skill_discovery_timeout(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from fastapi import HTTPException
+
+    from omnigent.server.routes import skills as skills_routes
+
+    monkeypatch.setattr(skills_routes, "_SKILLS_TIMEOUT_S", 0.01)
+    host_conn = SimpleNamespace(host_id="host-silent", pending_skills={})
+    registry = SimpleNamespace(send_text=lambda conn, text: None)
+
+    with caplog.at_level("WARNING", logger=skills_routes.__name__):
+        with pytest.raises(HTTPException) as raised:
+            await skills_routes.request_host_skills(
+                host_registry=registry,  # type: ignore[arg-type]
+                host_conn=host_conn,  # type: ignore[arg-type]
+                harness="claude",
+                path="/work",
+            )
+
+    assert raised.value.status_code == 504
+    assert "host-silent" in raised.value.detail
+    assert host_conn.pending_skills == {}
+    records = [r for r in caplog.records if r.name == skills_routes.__name__]
+    assert len(records) == 1
+    message = records[0].getMessage()
+    assert records[0].levelname == "WARNING"
+    assert "host_id=host-silent" in message
+    assert "harness=claude" in message
+    assert "elapsed=" in message
