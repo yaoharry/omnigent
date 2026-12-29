@@ -95,10 +95,9 @@ def drop_fields(evidence: DisconnectEvidence | None) -> Mapping[str, str]:
     return {key: value for key, value in attributes.items() if key.startswith("drop_")}
 
 
-# Each runner's latest drop, and whether the runner continued on another replica since.
+# Each runner's latest drop, and whether its outage here is still open: not yet
+# claimed by a reconnect, settled by the disconnect sweep, or continued elsewhere.
 _recent_drops: OrderedDict[str, tuple[DisconnectEvidence, bool]] = OrderedDict()
-# Each runner's newest connect time, so a reconnect only names its predecessor's drop.
-_last_connections: OrderedDict[str, float] = OrderedDict()
 _recent_drops_lock = threading.Lock()
 
 
@@ -107,66 +106,56 @@ def remember_runner_drop(
 ) -> None:
     """Keep *runner_id*'s latest tunnel drop for failures decided after the tunnel is gone.
 
-    A *handed_off* runner continues on another replica (see
-    :func:`note_runner_continued_elsewhere`).
+    A *handed_off* runner continues on another replica, so its outage here starts closed.
     """
+    if evidence is None:
+        return
     with _recent_drops_lock:
-        if evidence is not None:
-            _recent_drops[runner_id] = (evidence, False)
-            _recent_drops.move_to_end(runner_id)
-            while len(_recent_drops) > _RECENT_DROP_LIMIT:
-                _recent_drops.popitem(last=False)
-    if handed_off:
-        note_runner_continued_elsewhere(runner_id)
+        _recent_drops[runner_id] = (evidence, not handed_off)
+        _recent_drops.move_to_end(runner_id)
+        while len(_recent_drops) > _RECENT_DROP_LIMIT:
+            _recent_drops.popitem(last=False)
 
 
-def note_runner_continued_elsewhere(runner_id: str | None) -> None:
-    """Record that *runner_id* ran on another replica after its last drop here.
+def close_runner_outage(runner_id: str | None, evidence: DisconnectEvidence | None = None) -> None:
+    """Close *runner_id*'s open outage here, or only the one *evidence* opened.
 
-    This replica's history then no longer says what preceded a later return, so a
-    reconnect names no drop; this replica's own relay still reads it.
+    Called once the outage is reconciled (settled by the sweep, or the runner found
+    live elsewhere); a later reconnect then names no drop. The relay still reads it.
     """
     if runner_id is None:
         return
     with _recent_drops_lock:
-        _last_connections.pop(runner_id, None)
         entry = _recent_drops.get(runner_id)
-        if entry is not None:
-            _recent_drops[runner_id] = (entry[0], True)
+        if entry is not None and (evidence is None or entry[0] is evidence):
+            _recent_drops[runner_id] = (entry[0], False)
 
 
-def record_runner_connection(runner_id: str, connected_at: float) -> float | None:
-    """Store *runner_id*'s newest connect time and return the previous one, if known."""
-    with _recent_drops_lock:
-        previous = _last_connections.get(runner_id)
-        _last_connections[runner_id] = connected_at
-        _last_connections.move_to_end(runner_id)
-        while len(_last_connections) > _RECENT_DROP_LIMIT:
-            _last_connections.popitem(last=False)
-    return previous
+def claim_open_runner_drop(runner_id: str) -> DisconnectEvidence | None:
+    """Return the drop of *runner_id*'s open outage here and close it, else ``None``.
 
-
-def recent_runner_drop(
-    runner_id: str | None, *, since: float, include_handoffs: bool = True
-) -> DisconnectEvidence | None:
-    """Return *runner_id*'s latest drop at or after *since* (Unix epoch seconds), else ``None``.
-
-    With ``include_handoffs=False``, a drop the runner continued elsewhere after is skipped.
+    The first reconnect after a drop is the only one it can explain.
     """
+    with _recent_drops_lock:
+        entry = _recent_drops.get(runner_id)
+        if entry is None or not entry[1]:
+            return None
+        _recent_drops[runner_id] = (entry[0], False)
+        return entry[0]
+
+
+def recent_runner_drop(runner_id: str | None, *, since: float) -> DisconnectEvidence | None:
+    """Return *runner_id*'s latest drop at or after *since* (Unix epoch seconds), else ``None``."""
     if runner_id is None:
         return None
     with _recent_drops_lock:
         entry = _recent_drops.get(runner_id)
-    if entry is None:
+    if entry is None or entry[0].disconnected_at < since:
         return None
-    evidence, handed_off = entry
-    if evidence.disconnected_at < since or (handed_off and not include_handoffs):
-        return None
-    return evidence
+    return entry[0]
 
 
 def reset_for_tests() -> None:
-    """Forget every remembered drop and connection (test isolation)."""
+    """Forget every remembered drop (test isolation)."""
     with _recent_drops_lock:
         _recent_drops.clear()
-        _last_connections.clear()

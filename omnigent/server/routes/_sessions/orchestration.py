@@ -205,8 +205,8 @@ from omnigent.server.bundles import (
 from omnigent.server.child_questions import child_questions_turn_flag
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.disconnect_evidence import (
+    close_runner_outage,
     drop_fields,
-    note_runner_continued_elsewhere,
     recent_runner_drop,
 )
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
@@ -6608,7 +6608,7 @@ async def _mark_runner_sessions_offline_once(
         if _runner_stamp_is_live_elsewhere(
             stamp=binding[1], reference_stamp=conv.runner_last_seen
         ):
-            note_runner_continued_elsewhere(conv.runner_id)
+            close_runner_outage(conv.runner_id)
             _relinquish_session_live_state(conv.id)
             _logger.info(
                 "Runner %s renewed liveness for session %s during offline sweep; "
@@ -13265,7 +13265,7 @@ async def _relay_runner_stream(
             elif decision in ("live_elsewhere", "handed_off"):
                 # The runner re-tunnelled to another replica before this one
                 # noticed the drop; that replica now owns the turn.
-                note_runner_continued_elsewhere(outage_runner_id)
+                close_runner_outage(outage_runner_id)
                 _relinquish_session_live_state(session_id)
                 _logger.info(
                     "Relay: runner live on another replica for session=%s; no failure to report",

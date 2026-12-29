@@ -154,19 +154,28 @@ def test_remembered_drops_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     # A later empty drop keeps the earlier evidence; the cutoff is inclusive.
     disconnect_evidence.remember_runner_drop("runner-2", None)
     assert disconnect_evidence.recent_runner_drop("runner-0", since=0.0) is None
+    assert disconnect_evidence.claim_open_runner_drop("runner-0") is None
     assert disconnect_evidence.recent_runner_drop("runner-2", since=2.0) is not None
     assert disconnect_evidence.recent_runner_drop("runner-2", since=2.5) is None
     assert disconnect_evidence.recent_runner_drop(None, since=0.0) is None
 
-    # A handoff drop is kept for its own relay but skipped by a later reconnect.
-    disconnect_evidence.remember_runner_drop("runner-2", _evidence(at=3.0), handed_off=True)
-    assert disconnect_evidence.recent_runner_drop("runner-2", since=0.0) is not None
-    assert (
-        disconnect_evidence.recent_runner_drop("runner-2", since=0.0, include_handoffs=False)
-        is None
-    )
 
-    for index in range(3):
-        disconnect_evidence.record_runner_connection(f"runner-{index}", float(index))
-    assert disconnect_evidence.record_runner_connection("runner-0", 9.0) is None
-    assert disconnect_evidence.record_runner_connection("runner-2", 9.0) == 2.0
+def test_only_an_open_outage_names_a_reconnect_drop() -> None:
+    # A claim is one-shot, and closing a newer drop's outage needs that drop.
+    first = _evidence(at=1.0)
+    disconnect_evidence.remember_runner_drop("runner", first)
+    assert disconnect_evidence.claim_open_runner_drop("runner") is first
+    assert disconnect_evidence.claim_open_runner_drop("runner") is None
+    second = _evidence(at=2.0)
+    disconnect_evidence.remember_runner_drop("runner", second)
+    disconnect_evidence.close_runner_outage("runner", first)
+    assert disconnect_evidence.claim_open_runner_drop("runner") is second
+
+    # A settled or handed-off outage stays visible to its own relay only.
+    disconnect_evidence.remember_runner_drop("runner", _evidence(at=3.0))
+    disconnect_evidence.close_runner_outage("runner")
+    assert disconnect_evidence.claim_open_runner_drop("runner") is None
+    disconnect_evidence.remember_runner_drop("runner", _evidence(at=4.0), handed_off=True)
+    assert disconnect_evidence.claim_open_runner_drop("runner") is None
+    assert disconnect_evidence.recent_runner_drop("runner", since=4.0) is not None
+    disconnect_evidence.close_runner_outage(None)

@@ -144,11 +144,10 @@ from omnigent.server.background_session_titles import (
 from omnigent.server.client_capabilities import ClientCapabilitiesMiddleware
 from omnigent.server.disconnect_evidence import (
     DisconnectEvidence,
+    claim_open_runner_drop,
+    close_runner_outage,
     drop_attributes,
     drop_fields,
-    note_runner_continued_elsewhere,
-    recent_runner_drop,
-    record_runner_connection,
     remember_runner_drop,
 )
 from omnigent.server.feature_flags import (
@@ -6626,7 +6625,7 @@ def create_app(
         if _runner_live_on_another_replica_from_conversations(
             affected, runner_id, reference_stamp
         ):
-            note_runner_continued_elsewhere(runner_id)
+            close_runner_outage(runner_id)
             for conv in affected:
                 _relinquish_session_live_state(conv.id)
             _logger.info(
@@ -6655,7 +6654,7 @@ def create_app(
             if _runner_live_on_another_replica_from_conversations(
                 affected, runner_id, reference_stamp
             ):
-                note_runner_continued_elsewhere(runner_id)
+                close_runner_outage(runner_id)
                 for conv in affected:
                     _relinquish_session_live_state(conv.id)
                 return
@@ -6674,7 +6673,7 @@ def create_app(
                     and conv.live_status in ("idle", "failed")
                 ):
                     # Another replica settled this turn while this replica kept its old cache.
-                    note_runner_continued_elsewhere(runner_id)
+                    close_runner_outage(runner_id)
                     _relinquish_session_live_state(conv.id)
                     _clear_departed_runner_background_work(conv, int(time.time()))
                     continue
@@ -6736,6 +6735,8 @@ def create_app(
             host_session_recoverer=host_session_recoverer,
             interrupted_at=interrupted_at,
         )
+        # This outage is settled; a later cold return names no drop for unrelated turns.
+        close_runner_outage(runner_id, evidence)
         if relaunch_host_id is not None:
             # Settlement must still own the old binding before a launch rotates it.
             await _relaunch_held_sessions(affected, relaunch_host_id)
@@ -7185,7 +7186,6 @@ def create_app(
         )
         from omnigent.server.routes._sessions.helpers import _last_task_error_from_labels
         from omnigent.server.routes._sessions.orchestration import (
-            RUNNER_DISCONNECT_GRACE_S,
             _host_recovery_owns_turn,
             _publish_turn_lost_with_runner,
             _record_turn_lost_with_runner,
@@ -7201,21 +7201,9 @@ def create_app(
             return
         # Status edges applied after this point come from work on this connection.
         connect_intake = _next_status_intake()
-        # A turn this reconnect finds lost was ended by the previous connection's drop,
-        # however long a host hold kept it; fall back to the grace when that is unknown.
-        # Skip a drop the runner continued on another replica after; the turn may have run there.
-        previous_connected_at = record_runner_connection(runner_id, connection.connected_at)
-        lost_turn_drop = drop_fields(
-            recent_runner_drop(
-                runner_id,
-                since=(
-                    connection.connected_at - RUNNER_DISCONNECT_GRACE_S
-                    if previous_connected_at is None
-                    else previous_connected_at
-                ),
-                include_handoffs=False,
-            )
-        )
+        # A turn this reconnect finds lost was ended by the outage it closes here, however
+        # long a host hold kept it open; a reconciled or already-claimed outage names none.
+        lost_turn_drop = drop_fields(claim_open_runner_drop(runner_id))
         _logger.info(
             "Runner connected",
             extra=debug_event("runner_connected", runner_id=runner_id),
