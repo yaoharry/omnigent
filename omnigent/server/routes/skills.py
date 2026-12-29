@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import secrets
+import time
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -34,6 +36,8 @@ from omnigent.spec.types import AgentSpec
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store import PermissionStore
+
+_logger = logging.getLogger(__name__)
 
 _SKILLS_TIMEOUT_S = 15.0
 
@@ -256,6 +260,7 @@ async def request_host_skills(
     request_id = secrets.token_hex(8)
     future: asyncio.Future[HostSkillsResultFrame] = asyncio.get_running_loop().create_future()
     host_conn.pending_skills[request_id] = future
+    started = time.monotonic()
     try:
         host_registry.send_text(
             host_conn,
@@ -282,6 +287,12 @@ async def request_host_skills(
             detail=f"host '{host_conn.host_id}' connection lost",
         ) from exc
     except TimeoutError as exc:
+        _logger.warning(
+            "Host skill discovery timed out: host_id=%s harness=%s elapsed=%.1fs",
+            host_conn.host_id,
+            harness,
+            time.monotonic() - started,
+        )
         raise HTTPException(
             status_code=504,
             detail=(
