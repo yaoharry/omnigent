@@ -5288,6 +5288,8 @@ def server(
             arguments.extend(["--agent", agent_dir])
         if not auto_open:
             arguments.append("--no-open")
+        # The supervisor parent never runs a lifespan, so it serves with collection restored.
+        startup_gc.resume_after_startup()
         supervisor.run_pair(
             pair_lease,
             arguments=arguments,

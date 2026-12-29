@@ -341,3 +341,25 @@ def test_stopping_during_a_batch_sends_no_later_project(monkeypatch: pytest.Monk
     poll_until(lambda: not forwarder.running)
     assert sent == ["project-a"]
     assert running_after_close == [True]  # the thread has not exited yet, so it still runs
+
+
+def test_the_project_plane_resumes_a_paused_collector_before_serving(
+    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The project plane never reaches the heap freeze, so it must not serve with GC off."""
+    import gc
+
+    from omnigent.server import startup_gc
+
+    monkeypatch.setattr(startup_gc, "_paused", False)
+    project_plane, _provider = _app(
+        db_uri, tmp_path / "project", "factory,factory_ticket_activity_forward", plane="project"
+    )
+    gc.enable()
+    try:
+        startup_gc.pause_for_startup()
+        assert not gc.isenabled()
+        with TestClient(project_plane):
+            assert gc.isenabled()
+    finally:
+        gc.enable()

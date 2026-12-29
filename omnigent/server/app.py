@@ -3488,6 +3488,8 @@ def create_app(
             try:
                 if await asyncio.to_thread(project_background_open):
                     ensure_project_factory_loops()
+                # This plane never reaches the heap freeze below; serve with collection restored.
+                startup_gc.resume_after_startup()
                 with monitor_event_loop():
                     yield
             finally:

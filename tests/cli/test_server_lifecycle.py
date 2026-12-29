@@ -940,7 +940,7 @@ def test_server_stop_finds_untracked_orphan_when_pidfile_lost(
     assert "Stopped the background server." in result.output
 
 
-@pytest.mark.parametrize("outcome", ["served", "startup_failure"])
+@pytest.mark.parametrize("outcome", ["served", "startup_failure", "supervisor"])
 def test_foreground_server_pauses_gc_for_startup_and_always_restores_it(
     monkeypatch, tmp_path, db_uri, outcome
 ):
@@ -979,11 +979,22 @@ def test_foreground_server_pauses_gc_for_startup_and_always_restores_it(
         return apps[-1]
 
     monkeypatch.setattr(app_module, "create_app", build)
+    if outcome == "supervisor":
+        from omnigent.planes import supervisor
+
+        # The supervisor parent never runs a lifespan, so it must serve with GC restored.
+        monkeypatch.setattr(
+            supervisor, "run_pair", lambda *args, **kwargs: states.append(gc.isenabled())
+        )
     gc.enable()
     try:
-        result = CliRunner().invoke(cli, ["server", "--no-open"])
-        assert states[0] is False, "the collector ran while the server built its startup heap"
-        assert (result.exit_code == 0) == (outcome == "served"), result.output
+        flags = ["--two-process"] if outcome == "supervisor" else []
+        result = CliRunner().invoke(cli, ["server", "--no-open", *flags])
+        if outcome == "supervisor":
+            assert states == [True], "the supervisor parent served with the collector off"
+        else:
+            assert states[0] is False, "the collector ran while the server built its startup heap"
+        assert (result.exit_code == 0) == (outcome != "startup_failure"), result.output
         assert gc.isenabled(), "a finished or failed boot left the collector off"
     finally:
         gc.enable()
